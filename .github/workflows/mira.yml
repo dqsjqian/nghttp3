@@ -1,9 +1,10 @@
 name: mira
 on:
   push:
-    branches: [mira]
+    branches: [main]
+    tags: ['v*-mira.*']
   pull_request:
-    branches: [mira]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -34,9 +35,11 @@ jobs:
       - name: Build and test source archive
         shell: bash
         run: |
+          archive=$(ls build/dist/nghttp3-*.tar.xz)
+          name=$(basename "$archive" .tar.xz)
           mkdir -p build/source
-          tar -xf build/dist/nghttp3-1.18.0-mira.1.tar.xz -C build/source
-          cmake -S build/source/nghttp3-1.18.0-mira.1 -B build/verify -DCMAKE_BUILD_TYPE=Release -DENABLE_LIB_ONLY=ON -DENABLE_SHARED_LIB=OFF -DENABLE_STATIC_LIB=ON -DBUILD_TESTING=ON
+          tar -xf "$archive" -C build/source
+          cmake -S "build/source/$name" -B build/verify -DCMAKE_BUILD_TYPE=Release -DENABLE_LIB_ONLY=ON -DENABLE_SHARED_LIB=OFF -DENABLE_STATIC_LIB=ON -DBUILD_TESTING=ON
           cmake --build build/verify --config Release --target main --parallel 4
           ctest --test-dir build/verify -C Release --output-on-failure
       - uses: actions/upload-artifact@v4
