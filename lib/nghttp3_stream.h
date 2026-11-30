@@ -41,10 +41,24 @@
 
 #define NGHTTP3_STREAM_MIN_CHUNK_SIZE 256
 
+/* NGHTTP3_STREAM_MIN_INQ_BUFLEN is the minimum size of a buffer in
+   nghttp3_stream.inq. */
+#define NGHTTP3_STREAM_MIN_INQ_BUFLEN 256
+/* NGHTTP3_STREAM_CAP_INQ_BUFLEN is the maximum geometric growth in
+   buffer size in nghttp3_stream.inq.  If there is more data to
+   buffer, it is allocated in its own size. */
+#define NGHTTP3_STREAM_CAP_INQ_BUFLEN 16384
+
 /* NGHTTP3_MIN_UNSENT_BYTES is the minimum unsent bytes which is large
    enough to fill outgoing single QUIC packet or TLS record in case of
    QMux (Cut 2 bytes for QMux record length). */
 #define NGHTTP3_MIN_UNSENT_BYTES 16382
+
+/* NGHTTP3_MAX_QENC_UNACKED_BYTES is the number of bytes buffered in
+   QPACK encoder stream, and not yet acknowledged by a remote
+   endpoint, at which QPACK encoder stops inserting new entries into
+   the dynamic table. */
+#define NGHTTP3_MAX_QENC_UNACKED_BYTES 16384
 
 /* NGHTTP3_STREAM_MIN_WRITELEN is the minimum length of write to cause
    the stream to reschedule. */
@@ -116,6 +130,10 @@ typedef struct nghttp3_stream_read_state {
 /* NGHTTP3_STREAM_FLAG_READ_EOF indicates that remote endpoint sent
    fin. */
 #define NGHTTP3_STREAM_FLAG_READ_EOF 0x0020U
+/* NGHTTP3_STREAM_FLAG_CLOSED indicates that QUIC stream was closed.
+   nghttp3_stream object can still be alive because it has received
+   all stream data, and is blocked by QPACK decoder. */
+#define NGHTTP3_STREAM_FLAG_CLOSED 0x0040U
 /* NGHTTP3_STREAM_FLAG_SHUT_WR indicates that any further write
    operation to a stream is prohibited. */
 #define NGHTTP3_STREAM_FLAG_SHUT_WR 0x0100U
@@ -209,6 +227,9 @@ struct nghttp3_stream {
          stream is blocked by QPACK decoder. */
       nghttp3_ringbuf inq;
       nghttp3_qpack_stream_context qpack_sctx;
+      /* field_blocklen is the sum of the decoded field name and value
+         length. */
+      size_t field_blocklen;
       /* conn is a reference to underlying connection.  It could be NULL
          if stream is not a request stream. */
       nghttp3_conn *conn;
@@ -235,6 +256,15 @@ struct nghttp3_stream {
         nghttp3_stream_http_state hstate;
         nghttp3_http_state http;
       } rx;
+
+      /* close_rx_app_error_code, close_tx_app_error_code, and
+         close_flags are the arguments passed to
+         nghttp3_conn_close_stream2.  They are kept until the deferred
+         deletion of this object takes place, and are only used when
+         NGHTTP3_STREAM_FLAG_CLOSED is set. */
+      uint64_t close_rx_app_error_code;
+      uint64_t close_tx_app_error_code;
+      uint32_t close_flags;
 
       uint16_t flags;
     };

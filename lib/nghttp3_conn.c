@@ -27,6 +27,11 @@
 #include <assert.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
+
+#ifdef HAVE_WINDOWS_H
+#  include <windows.h>
+#endif /* defined(HAVE_WINDOWS_H) */
 
 #include "nghttp3_mem.h"
 #include "nghttp3_macro.h"
@@ -282,6 +287,45 @@ static int cycle_less(const nghttp3_pq_entry *lhsx,
   return rhs->cycle - lhs->cycle <= NGHTTP3_TNODE_MAX_CYCLE_GAP;
 }
 
+static uint64_t internal_seed_fallback(void) {
+  time_t t;
+
+  t = time(NULL);
+  if (t == -1) {
+    return 0;
+  }
+
+  return (uint64_t)t * 1000000000;
+}
+
+#if defined(HAVE_QUERYPERFORMANCECOUNTER) && !defined(__CYGWIN__)
+static uint64_t internal_seed(void) {
+  LARGE_INTEGER ticks;
+
+  if (!QueryPerformanceCounter(&ticks)) {
+    return internal_seed_fallback();
+  }
+
+  return (uint64_t)ticks.QuadPart;
+}
+#elif defined(HAVE_CLOCK_GETTIME) && HAVE_DECL_CLOCK_MONOTONIC
+static uint64_t internal_seed(void) {
+  struct timespec tp;
+  int rv;
+
+  rv = clock_gettime(CLOCK_MONOTONIC, &tp);
+  if (rv == -1) {
+    return internal_seed_fallback();
+  }
+
+  return (uint64_t)tp.tv_sec * 1000000000 + (uint64_t)tp.tv_nsec;
+}
+#else  /* (!defined(HAVE_QUERYPERFORMANCECOUNTER) || defined(__CYGWIN__))&&    \
+          (!defined(HAVE_CLOCK_GETTIME) || !HAVE_DECL_CLOCK_MONOTONIC) */
+static uint64_t internal_seed(void) { return internal_seed_fallback(); }
+#endif /* (!defined(HAVE_QUERYPERFORMANCECOUNTER) || defined(__CYGWIN__)) &&   \
+          (!defined(HAVE_CLOCK_GETTIME) || !HAVE_DECL_CLOCK_MONOTONIC) */
+
 static int conn_new(nghttp3_conn **pconn, int server, int callbacks_version,
                     const nghttp3_callbacks *callbacks, int settings_version,
                     const nghttp3_settings *settings, const nghttp3_mem *mem,
@@ -319,7 +363,7 @@ static int conn_new(nghttp3_conn **pconn, int server, int callbacks_version,
   if (callbacks->rand) {
     callbacks->rand((uint8_t *)&map_seed, sizeof(map_seed));
   } else {
-    map_seed = 0;
+    map_seed = internal_seed();
   }
 
   nghttp3_map_init(&conn->streams, map_seed, mem);
@@ -355,12 +399,15 @@ static int conn_new(nghttp3_conn **pconn, int server, int callbacks_version,
     conn->local.settings.origin_list = NULL;
   }
   conn->remote.settings.max_field_section_size = NGHTTP3_VARINT_MAX;
+  conn->remote.bidi.max_concurrent_streams = SIZE_MAX;
   conn->mem = mem;
   conn->user_data = user_data;
   conn->server = server;
   conn->rx.goaway_id = NGHTTP3_VARINT_MAX + 1;
   conn->tx.goaway_id = NGHTTP3_VARINT_MAX + 1;
   conn->rx.max_stream_id_bidi = -4;
+  nghttp3_buf_init(&conn->tx.qpack.rbuf);
+  nghttp3_buf_init(&conn->tx.qpack.ebuf);
 
   *pconn = conn;
 
@@ -503,6 +550,13 @@ nghttp3_ssize nghttp3_conn_read_stream2(nghttp3_conn *conn, int64_t stream_id,
 
         if ((conn->flags & NGHTTP3_CONN_FLAG_GOAWAY_QUEUED) &&
             conn->tx.goaway_id <= stream_id) {
+          /* A few requests might have been sent before a remote
+             endpoint received GOAWAY, but receiving too many of them
+             is suspicious. */
+          if (conn_glitch_ratelim_drain(conn, 1, ts) != 0) {
+            return NGHTTP3_ERR_H3_EXCESSIVE_LOAD;
+          }
+
           stream->rstate.state = NGHTTP3_REQ_STREAM_STATE_IGN_REST;
 
           rv = nghttp3_conn_reject_stream(conn, stream);
@@ -517,6 +571,12 @@ nghttp3_ssize nghttp3_conn_read_stream2(nghttp3_conn *conn, int64_t stream_id,
       } else {
         /* unidirectional stream */
         if (srclen == 0 && fin) {
+          /* Receiving too frequent 0 length unidirectional stream is
+             suspicious. */
+          if (conn_glitch_ratelim_drain(conn, 1, ts) != 0) {
+            return NGHTTP3_ERR_H3_EXCESSIVE_LOAD;
+          }
+
           return 0;
         }
 
@@ -529,6 +589,12 @@ nghttp3_ssize nghttp3_conn_read_stream2(nghttp3_conn *conn, int64_t stream_id,
       stream->rx.hstate = NGHTTP3_HTTP_STATE_REQ_INITIAL;
     } else if (nghttp3_server_stream_uni(stream_id)) {
       if (srclen == 0 && fin) {
+        /* Receiving too frequent 0 length unidirectional stream is
+           suspicious. */
+        if (conn_glitch_ratelim_drain(conn, 1, ts) != 0) {
+          return NGHTTP3_ERR_H3_EXCESSIVE_LOAD;
+        }
+
         return 0;
       }
 
@@ -1043,8 +1109,10 @@ nghttp3_ssize nghttp3_conn_read_control(nghttp3_conn *conn,
         return NGHTTP3_ERR_H3_ID_ERROR;
       }
 
-      /* Receiving same GOAWAY ID is suspicious. */
-      if (conn->rx.goaway_id == (int64_t)rvint->acc &&
+      /* Receiving GOAWAY more than once is suspicious regardless of
+         its ID.  Lowering ID in each frame must not evade the glitch
+         rate limiter.  The first GOAWAY is not counted. */
+      if ((conn->flags & NGHTTP3_CONN_FLAG_GOAWAY_RECVED) &&
           conn_glitch_ratelim_drain(conn, 1, ts) != 0) {
         return NGHTTP3_ERR_H3_EXCESSIVE_LOAD;
       }
@@ -1083,8 +1151,11 @@ nghttp3_ssize nghttp3_conn_read_control(nghttp3_conn *conn,
         return NGHTTP3_ERR_H3_FRAME_ERROR;
       }
 
-      /* Receiving same MAX_PUSH_ID is suspicious. */
-      if (conn->local.uni.max_pushes == rvint->acc + 1 &&
+      /* Receiving MAX_PUSH_ID more than once is suspicious regardless
+         of its value.  Raising the value in each frame must not evade
+         the glitch rate limiter.  The first MAX_PUSH_ID is not
+         counted; max_pushes is nonzero once it has been received. */
+      if (conn->local.uni.max_pushes &&
           conn_glitch_ratelim_drain(conn, 1, ts) != 0) {
         return NGHTTP3_ERR_H3_EXCESSIVE_LOAD;
       }
@@ -1224,6 +1295,12 @@ nghttp3_ssize nghttp3_conn_read_control(nghttp3_conn *conn,
           return NGHTTP3_ERR_H3_FRAME_ERROR;
         }
 
+        /* ORIGIN frame can carry any number of origins.  We do not
+           expect too many origins either. */
+        if (conn_glitch_ratelim_drain(conn, 1, ts) != 0) {
+          return NGHTTP3_ERR_H3_EXCESSIVE_LOAD;
+        }
+
         if (len < conn->rx.originlen) {
           /* ASCII-Origin does not fit into this buffer.  Needs
              buffering. */
@@ -1351,6 +1428,12 @@ static int conn_delete_stream(nghttp3_conn *conn, nghttp3_stream *stream,
   if (stream->qpack_blocked_pe.index != NGHTTP3_PQ_BAD_INDEX) {
     nghttp3_conn_qpack_blocked_streams_remove(conn, stream);
 
+    if (stream->flags & NGHTTP3_STREAM_FLAG_SHUT_RD) {
+      assert(conn->qpack_blocked_streams_cancelled > 0);
+
+      --conn->qpack_blocked_streams_cancelled;
+    }
+
     rv = nghttp3_qpack_decoder_cancel_stream(&conn->qdec, stream->node.id);
     if (rv != 0) {
       return rv;
@@ -1383,6 +1466,12 @@ static int conn_delete_stream(nghttp3_conn *conn, nghttp3_stream *stream,
     }
   }
 
+  /* The stream is still visible to an application during the
+     callbacks above, and they might have scheduled it again (e.g., by
+     calling nghttp3_conn_resume_stream).  Unschedule it here, so that
+     the scheduler never refers to the deleted stream. */
+  nghttp3_conn_unschedule_stream(conn, stream);
+
   if (conn->server && nghttp3_client_stream_bidi(stream->node.id)) {
     assert(conn->remote.bidi.num_streams > 0);
 
@@ -1410,36 +1499,60 @@ static int conn_process_blocked_stream_data(nghttp3_conn *conn,
 
   assert(nghttp3_client_stream_bidi(stream->node.id));
 
-  for (;;) {
-    len = nghttp3_ringbuf_len(&stream->inq);
-    if (len == 0) {
-      break;
-    }
-
-    buf = nghttp3_ringbuf_get(&stream->inq, 0);
-
+  if (nghttp3_ringbuf_len(&stream->inq) == 0) {
+    /* No stream data was buffered while stream was blocked.  We still
+       need to resume stream because HEADERS frame that ends with the
+       field section prefix must be completed, and fin might have been
+       received. */
     nconsumed = nghttp3_conn_read_bidi(
-      conn, &nproc, stream, buf->pos, nghttp3_buf_len(buf),
-      len == 1 && (stream->flags & NGHTTP3_STREAM_FLAG_READ_EOF), ts);
+      conn, &nproc, stream, NULL, 0,
+      (stream->flags & NGHTTP3_STREAM_FLAG_READ_EOF) != 0, ts);
     if (nconsumed < 0) {
       return (int)nconsumed;
     }
 
-    buf->pos += nproc;
+    assert(0 == nconsumed);
+  } else {
+    for (;;) {
+      len = nghttp3_ringbuf_len(&stream->inq);
+      if (len == 0) {
+        break;
+      }
 
-    rv = conn_call_deferred_consume(conn, stream, (size_t)nconsumed);
-    if (rv != 0) {
-      return rv;
-    }
+      buf = nghttp3_ringbuf_get(&stream->inq, 0);
 
-    if (nghttp3_buf_len(buf) == 0) {
-      nghttp3_buf_free(buf, stream->mem);
-      nghttp3_ringbuf_pop_front(&stream->inq);
-    }
+      nconsumed = nghttp3_conn_read_bidi(
+        conn, &nproc, stream, buf->pos, nghttp3_buf_len(buf),
+        len == 1 && (stream->flags & NGHTTP3_STREAM_FLAG_READ_EOF), ts);
+      if (nconsumed < 0) {
+        return (int)nconsumed;
+      }
 
-    if (stream->flags & NGHTTP3_STREAM_FLAG_QPACK_DECODE_BLOCKED) {
-      break;
+      buf->pos += nproc;
+
+      rv = conn_call_deferred_consume(conn, stream, (size_t)nconsumed);
+      if (rv != 0) {
+        return rv;
+      }
+
+      if (nghttp3_buf_len(buf) == 0) {
+        nghttp3_buf_free(buf, stream->mem);
+        nghttp3_ringbuf_pop_front(&stream->inq);
+      }
+
+      if (stream->flags & NGHTTP3_STREAM_FLAG_QPACK_DECODE_BLOCKED) {
+        break;
+      }
     }
+  }
+
+  if (!(stream->flags & NGHTTP3_STREAM_FLAG_QPACK_DECODE_BLOCKED) &&
+      (stream->flags & NGHTTP3_STREAM_FLAG_CLOSED)) {
+    assert(stream->qpack_blocked_pe.index == NGHTTP3_PQ_BAD_INDEX);
+
+    return conn_delete_stream(conn, stream, stream->close_flags,
+                              stream->close_rx_app_error_code,
+                              stream->close_tx_app_error_code);
   }
 
   return 0;
@@ -1468,6 +1581,12 @@ nghttp3_ssize nghttp3_conn_read_qpack_encoder(nghttp3_conn *conn,
     nghttp3_conn_qpack_blocked_streams_pop(conn);
     stream->qpack_blocked_pe.index = NGHTTP3_PQ_BAD_INDEX;
     stream->flags &= (uint16_t)~NGHTTP3_STREAM_FLAG_QPACK_DECODE_BLOCKED;
+
+    if (stream->flags & NGHTTP3_STREAM_FLAG_SHUT_RD) {
+      assert(conn->qpack_blocked_streams_cancelled > 0);
+
+      --conn->qpack_blocked_streams_cancelled;
+    }
 
     rv = conn_process_blocked_stream_data(conn, stream, ts);
     if (rv != 0) {
@@ -1512,14 +1631,23 @@ nghttp3_ssize nghttp3_conn_read_bidi(nghttp3_conn *conn, size_t *pnproc,
                                      nghttp3_stream *stream, const uint8_t *src,
                                      size_t srclen, int fin,
                                      nghttp3_tstamp ts) {
-  const uint8_t *p = src, *end = src ? src + srclen : src;
+  const uint8_t *p, *end;
   int rv;
   nghttp3_stream_read_state *rstate = &stream->rstate;
   nghttp3_varint_read_state *rvint = &rstate->rvint;
   nghttp3_ssize nread;
   size_t nconsumed = 0;
-  int busy = 0;
+  int busy;
   size_t len;
+
+  if (srclen) {
+    p = src;
+    end = p + srclen;
+  } else {
+    src = (const uint8_t *)"";
+    p = src;
+    end = p;
+  }
 
   if (stream->flags & NGHTTP3_STREAM_FLAG_SHUT_RD) {
     *pnproc = srclen;
@@ -1540,6 +1668,12 @@ nghttp3_ssize nghttp3_conn_read_bidi(nghttp3_conn *conn, size_t *pnproc,
     }
     return 0;
   }
+
+  /* If stream was blocked by QPACK decoder at the end of HEADERS
+     frame, we have no more frame payload to read, but the field
+     section is not completed yet.  Complete it without waiting for
+     the further stream data. */
+  busy = rstate->state == NGHTTP3_REQ_STREAM_STATE_HEADERS && rstate->left == 0;
 
   for (; p != end || busy;) {
     busy = 0;
@@ -1683,8 +1817,20 @@ nghttp3_ssize nghttp3_conn_read_bidi(nghttp3_conn *conn, size_t *pnproc,
     case NGHTTP3_REQ_STREAM_STATE_HEADERS:
       len = (size_t)nghttp3_min(rstate->left, (uint64_t)(end - p));
       nread =
-        nghttp3_conn_on_headers(conn, stream, p, len, len == rstate->left);
+        nghttp3_conn_on_headers(conn, stream, p, len, len == rstate->left, ts);
       if (nread < 0) {
+        if (nread == NGHTTP3_ERR_MAX_FIELD_SECTION_SIZE_EXCEEDED) {
+          /* We do not expect too frequent field sections that exceed
+             the limit we have advertised. */
+          if (conn_glitch_ratelim_drain(conn, 1, ts) != 0) {
+            return NGHTTP3_ERR_H3_EXCESSIVE_LOAD;
+          }
+
+          rstate->state = NGHTTP3_REQ_STREAM_STATE_IGN_REST;
+          busy = 1;
+          break;
+        }
+
         return nread;
       }
 
@@ -1831,6 +1977,15 @@ int nghttp3_conn_on_data(nghttp3_conn *conn, nghttp3_stream *stream,
   return 0;
 }
 
+/*
+ * conn_qpack_blocked_streams returns the number of the blocked
+ * streams by QPACK decoder.
+ */
+static size_t conn_qpack_blocked_streams(const nghttp3_conn *conn) {
+  return nghttp3_pq_size(&conn->qpack_blocked_streams) -
+         conn->qpack_blocked_streams_cancelled;
+}
+
 static nghttp3_pq *conn_get_sched_pq(nghttp3_conn *conn, nghttp3_tnode *tnode) {
   assert(tnode->pri.urgency < NGHTTP3_URGENCY_LEVELS);
 
@@ -1840,7 +1995,7 @@ static nghttp3_pq *conn_get_sched_pq(nghttp3_conn *conn, nghttp3_tnode *tnode) {
 static nghttp3_ssize conn_decode_headers(nghttp3_conn *conn,
                                          nghttp3_stream *stream,
                                          const uint8_t *src, size_t srclen,
-                                         int fin) {
+                                         int fin, nghttp3_tstamp ts) {
   nghttp3_ssize nread;
   int rv;
   nghttp3_qpack_decoder *qdec = &conn->qdec;
@@ -1849,6 +2004,7 @@ static nghttp3_ssize conn_decode_headers(nghttp3_conn *conn,
   nghttp3_buf buf;
   nghttp3_recv_header recv_header = NULL;
   nghttp3_http_state *http;
+  size_t fieldlen;
   int request = 0;
   int trailers = 0;
 
@@ -1871,6 +2027,10 @@ static nghttp3_ssize conn_decode_headers(nghttp3_conn *conn,
   }
   http = &stream->rx.http;
 
+  if (srclen == 0) {
+    src = (const uint8_t *)"";
+  }
+
   nghttp3_buf_wrap_init(&buf, (uint8_t *)src, srclen);
   buf.last = buf.end;
 
@@ -1886,8 +2046,10 @@ static nghttp3_ssize conn_decode_headers(nghttp3_conn *conn,
     buf.pos += nread;
 
     if (flags & NGHTTP3_QPACK_DECODE_FLAG_BLOCKED) {
+      /* A remote endpoint does not count the streams for which
+         Stream Cancellation has been sent as blocked streams. */
       if (conn->local.settings.qpack_blocked_streams <=
-          nghttp3_pq_size(&conn->qpack_blocked_streams)) {
+          conn_qpack_blocked_streams(conn)) {
         return NGHTTP3_ERR_QPACK_DECOMPRESSION_FAILED;
       }
 
@@ -1896,11 +2058,20 @@ static nghttp3_ssize conn_decode_headers(nghttp3_conn *conn,
       if (rv != 0) {
         return rv;
       }
+
+      if (stream->flags & NGHTTP3_STREAM_FLAG_SHUT_RD) {
+        /* Read-side stream has been shut down in the middle of
+           processing the stream data, and Stream Cancellation has
+           already been sent. */
+        ++conn->qpack_blocked_streams_cancelled;
+      }
+
       break;
     }
 
     if (flags & NGHTTP3_QPACK_DECODE_FLAG_FINAL) {
       nghttp3_qpack_stream_context_reset(&stream->qpack_sctx);
+      stream->field_blocklen = 0;
       break;
     }
 
@@ -1909,6 +2080,29 @@ static nghttp3_ssize conn_decode_headers(nghttp3_conn *conn,
     }
 
     if (flags & NGHTTP3_QPACK_DECODE_FLAG_EMIT) {
+      fieldlen = nv.name->len + nv.value->len + 32;
+
+      if (fieldlen > conn->local.settings.max_field_section_size ||
+          stream->field_blocklen >
+            conn->local.settings.max_field_section_size - fieldlen) {
+        nghttp3_rcbuf_decref(nv.name);
+        nghttp3_rcbuf_decref(nv.value);
+
+        rv = conn_call_stop_sending(conn, stream, NGHTTP3_H3_EXCESSIVE_LOAD);
+        if (rv != 0) {
+          return rv;
+        }
+
+        rv = conn_call_reset_stream(conn, stream, NGHTTP3_H3_EXCESSIVE_LOAD);
+        if (rv != 0) {
+          return rv;
+        }
+
+        return NGHTTP3_ERR_MAX_FIELD_SECTION_SIZE_EXCEEDED;
+      }
+
+      stream->field_blocklen += fieldlen;
+
       rv = nghttp3_http_on_header(
         http, &nv, request, trailers,
         conn->server && conn->local.settings.enable_connect_protocol);
@@ -1916,6 +2110,13 @@ static nghttp3_ssize conn_decode_headers(nghttp3_conn *conn,
       case NGHTTP3_ERR_MALFORMED_HTTP_HEADER:
         break;
       case NGHTTP3_ERR_REMOVE_HTTP_HEADER:
+        /* The field is dropped without notifying application.  We do
+           not expect too frequent invalid fields. */
+        if (conn_glitch_ratelim_drain(conn, 1, ts) != 0) {
+          rv = NGHTTP3_ERR_H3_EXCESSIVE_LOAD;
+          break;
+        }
+
         rv = 0;
         break;
       case 0:
@@ -1946,12 +2147,12 @@ static nghttp3_ssize conn_decode_headers(nghttp3_conn *conn,
 nghttp3_ssize nghttp3_conn_on_headers(nghttp3_conn *conn,
                                       nghttp3_stream *stream,
                                       const uint8_t *src, size_t srclen,
-                                      int fin) {
+                                      int fin, nghttp3_tstamp ts) {
   if (srclen == 0 && !fin) {
     return 0;
   }
 
-  return conn_decode_headers(conn, stream, src, srclen, fin);
+  return conn_decode_headers(conn, stream, src, srclen, fin, ts);
 }
 
 int nghttp3_conn_on_settings_entry_received(nghttp3_conn *conn,
@@ -2065,6 +2266,13 @@ conn_on_priority_update_stream(nghttp3_conn *conn,
     if ((conn->flags & NGHTTP3_CONN_FLAG_GOAWAY_QUEUED) &&
         conn->tx.goaway_id <= stream_id) {
       /* Connection is going down.  Ignore priority signal. */
+      return 0;
+    }
+
+    /* Limiting streams under max_concurrent_streams is a good
+       defence. */
+    if (conn->remote.bidi.num_streams >=
+        conn->remote.bidi.max_concurrent_streams) {
       return 0;
     }
 
@@ -2528,6 +2736,10 @@ int nghttp3_conn_submit_request(nghttp3_conn *conn, int64_t stream_id,
 
   /* TODO Check GOAWAY last stream ID */
 
+  if (nvlen == 0) {
+    return NGHTTP3_ERR_INVALID_ARGUMENT;
+  }
+
   if (conn->flags & NGHTTP3_CONN_FLAG_GOAWAY_RECVED) {
     return NGHTTP3_ERR_CONN_CLOSING;
   }
@@ -2580,6 +2792,10 @@ int nghttp3_conn_submit_response(nghttp3_conn *conn, int64_t stream_id,
   assert(conn->server);
   assert(conn->tx.qenc);
 
+  if (nvlen == 0) {
+    return NGHTTP3_ERR_INVALID_ARGUMENT;
+  }
+
   stream = nghttp3_conn_find_stream(conn, stream_id);
   if (stream == NULL) {
     return NGHTTP3_ERR_STREAM_NOT_FOUND;
@@ -2619,6 +2835,10 @@ int nghttp3_conn_submit_shutdown_notice(nghttp3_conn *conn) {
 
   assert(conn->tx.ctrl);
 
+  if (conn->flags & NGHTTP3_CONN_FLAG_SHUTDOWN_COMMENCED) {
+    return 0;
+  }
+
   rv = nghttp3_stream_frq_emplace(conn->tx.ctrl, &fr);
   if (rv != 0) {
     return rv;
@@ -2643,6 +2863,10 @@ int nghttp3_conn_shutdown(nghttp3_conn *conn) {
   int rv;
 
   assert(conn->tx.ctrl);
+
+  if (conn->flags & NGHTTP3_CONN_FLAG_SHUTDOWN_COMMENCED) {
+    return 0;
+  }
 
   rv = nghttp3_stream_frq_emplace(conn->tx.ctrl, &fr);
   if (rv != 0) {
@@ -2735,9 +2959,10 @@ int nghttp3_conn_is_stream_writable2(const nghttp3_conn *conn,
     return 0;
   }
 
-  return (stream->flags & (NGHTTP3_STREAM_FLAG_FC_BLOCKED |
-                           NGHTTP3_STREAM_FLAG_READ_DATA_BLOCKED |
-                           NGHTTP3_STREAM_FLAG_SHUT_WR)) == 0;
+  return (stream->flags &
+          (NGHTTP3_STREAM_FLAG_FC_BLOCKED |
+           NGHTTP3_STREAM_FLAG_READ_DATA_BLOCKED | NGHTTP3_STREAM_FLAG_SHUT_WR |
+           NGHTTP3_STREAM_FLAG_CLOSED)) == 0;
 }
 
 int nghttp3_conn_resume_stream(nghttp3_conn *conn, int64_t stream_id) {
@@ -2770,8 +2995,21 @@ int nghttp3_conn_close_stream2(nghttp3_conn *conn, uint32_t flags,
                                int64_t stream_id, uint64_t rx_app_error_code,
                                uint64_t tx_app_error_code) {
   nghttp3_stream *stream = nghttp3_conn_find_stream(conn, stream_id);
+  int rv;
 
   if (stream == NULL) {
+    if (conn->server && nghttp3_client_stream_bidi(stream_id)) {
+      /* The stream has been closed without reading any stream data
+         (e.g., it is reset before stream data is delivered).
+         Remember that this stream ID has been used so that
+         PRIORITY_UPDATE frame which arrives later does not create a
+         stream which is never closed. */
+      rv = conn_bidi_idtr_open(conn, stream_id);
+      if (nghttp3_err_is_fatal(rv)) {
+        return rv;
+      }
+    }
+
     return NGHTTP3_ERR_STREAM_NOT_FOUND;
   }
 
@@ -2780,7 +3018,23 @@ int nghttp3_conn_close_stream2(nghttp3_conn *conn, uint32_t flags,
     return NGHTTP3_ERR_H3_CLOSED_CRITICAL_STREAM;
   }
 
-  nghttp3_conn_unschedule_stream(conn, stream);
+  /* If client has received all stream data, but the stream is blocked
+     by QPACK decoder, the buffered response can still be delivered
+     to an application.  Defer the deletion of the stream until it is
+     unblocked. */
+  if (!conn->server && stream->qpack_blocked_pe.index != NGHTTP3_PQ_BAD_INDEX &&
+      (stream->flags & NGHTTP3_STREAM_FLAG_READ_EOF) &&
+      !(stream->flags & NGHTTP3_STREAM_FLAG_SHUT_RD)) {
+    stream->flags |= NGHTTP3_STREAM_FLAG_CLOSED;
+    stream->close_flags = flags;
+    stream->close_rx_app_error_code = rx_app_error_code;
+    stream->close_tx_app_error_code = tx_app_error_code;
+
+    /* The closed stream must be unscheduled. */
+    nghttp3_conn_unschedule_stream(conn, stream);
+
+    return 0;
+  }
 
   return conn_delete_stream(conn, stream, flags, rx_app_error_code,
                             tx_app_error_code);
@@ -2803,6 +3057,14 @@ int nghttp3_conn_shutdown_stream_read(nghttp3_conn *conn, int64_t stream_id) {
     }
 
     stream->flags |= NGHTTP3_STREAM_FLAG_SHUT_RD;
+
+    if (stream->qpack_blocked_pe.index != NGHTTP3_PQ_BAD_INDEX) {
+      /* The stream stays in qpack_blocked_streams until it is
+         unblocked or closed so that the buffered stream data is
+         consumed, but a remote endpoint no longer counts it as
+         blocked stream once it receives Stream Cancellation. */
+      ++conn->qpack_blocked_streams_cancelled;
+    }
   }
 
   return nghttp3_qpack_decoder_cancel_stream(&conn->qdec, stream_id);
@@ -2839,6 +3101,8 @@ void nghttp3_conn_set_max_client_streams_bidi(nghttp3_conn *conn,
 
 void nghttp3_conn_set_max_concurrent_streams(nghttp3_conn *conn,
                                              size_t max_concurrent_streams) {
+  conn->remote.bidi.max_concurrent_streams = max_concurrent_streams;
+
   nghttp3_qpack_decoder_set_max_concurrent_streams(&conn->qdec,
                                                    max_concurrent_streams);
 }

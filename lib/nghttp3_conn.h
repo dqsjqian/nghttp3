@@ -85,6 +85,11 @@ struct nghttp3_conn {
   nghttp3_qpack_decoder qdec;
   nghttp3_qpack_encoder qenc;
   nghttp3_pq qpack_blocked_streams;
+  /* qpack_blocked_streams_cancelled is the number of streams in
+     qpack_blocked_streams for which QPACK Stream Cancellation has
+     been sent.  A remote endpoint no longer counts them as blocked
+     streams. */
+  size_t qpack_blocked_streams_cancelled;
   nghttp3_ratelim glitch_rlim;
   struct {
     nghttp3_pq spq;
@@ -120,6 +125,9 @@ struct nghttp3_conn {
          streams that are currently open.  This field is for server
          use only. */
       size_t num_streams;
+      /* max_concurrent_streams is the maximum number of bidirectional
+         streams that the remote endpoint can create concurrently. */
+      size_t max_concurrent_streams;
     } bidi;
     nghttp3_proto_settings settings;
   } remote;
@@ -211,7 +219,7 @@ int nghttp3_conn_on_priority_update(nghttp3_conn *conn,
 nghttp3_ssize nghttp3_conn_on_headers(nghttp3_conn *conn,
                                       nghttp3_stream *stream,
                                       const uint8_t *data, size_t datalen,
-                                      int fin);
+                                      int fin, nghttp3_tstamp ts);
 
 int nghttp3_conn_on_settings_entry_received(nghttp3_conn *conn,
                                             const nghttp3_frame_settings *fr);
